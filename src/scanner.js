@@ -1,43 +1,51 @@
 // src/scanner.js
 const path = require('path');
 const fs = require('fs');
-const { findFiles, writeJSONSync, ensureDirSync, loadConfig } = require('./utils');
+const { writeJSONSync, ensureDirSync, loadConfig } = require('./utils');
 const { GraphStore } = require('./store');
 const { buildCallEdges } = require('./edgebuilder');
 
 /**
  * Core scanning logic - extracts symbols, builds graph, outputs artifacts
  * Can be called by CLI or MCP server
- * @param {string} projectRoot - Absolute path to project root
+ * @param {string} projectRoot - Absolute path to project root (local cwd for GitHub mode)
  * @param {object} config - Loaded config object
  * @param {boolean} mcpMode - If true, skip heavy outputs (HTML, TOON) for faster MCP startup
+ * @param {VFS|null} vfs - Optional VFS instance. If null, a LocalVFS is created automatically.
  * @returns {Promise<object>} - The generated graph data { files, edges, generatedAt }
  */
-async function runScan(projectRoot, config, mcpMode = false) {
+async function runScan(projectRoot, config, mcpMode = false, vfs = null) {
+  // Auto-create LocalVFS when no VFS provided (backward-compatible)
+  if (!vfs) {
+    const { LocalVFS } = require('./vfs/local-vfs');
+    vfs = new LocalVFS(projectRoot, config);
+  }
+
   const outputDir = path.join(projectRoot, config.outputDir);
   const outputFile = path.join(outputDir, config.outputFile);
 
   ensureDirSync(outputDir);
-  
-  // Find files with configured extensions, respecting ignore list
-  const ignoreList = config.ignore || [];
-  let files = [];
+
   const extensions = config.extensions || ['.py'];
-  for (const ext of extensions) {
-    files.push(...findFiles(projectRoot, ext, [], ignoreList));
-  }
-  
+  const ignoreList = config.ignore || [];
+
+  // List files through the VFS (absolute paths for LocalVFS, repo-relative for GitHubVFS)
+  const fileEntries = await vfs.listFiles(extensions, ignoreList);
+
   const store = new GraphStore(projectRoot, config);
-  
+
   // Parse files incrementally
-  for (const filepath of files) {
+  for (const entry of fileEntries) {
+    // For LocalVFS: entry.path is absolute → path.resolve keeps it absolute
+    // For GitHubVFS: entry.path is repo-relative → path.resolve makes it absolute
+    // store.updateFile does path.relative(projectRoot, absolutePath) → relative key
+    const absolutePath = path.resolve(projectRoot, entry.path);
     try {
-      const contents = fs.readFileSync(filepath, 'utf8');
-      await store.updateFile(filepath, contents);
+      const contents = await vfs.readFile(entry.path);
+      await store.updateFile(absolutePath, contents);
     } catch (err) {
-      // Log to stderr for MCP compatibility
-      if (!mcpMode) console.error(`Failed to parse ${filepath}:`, err.message);
-      else process.stderr.write(`[CodeGraphX] Parse error ${filepath}: ${err.message}\n`);
+      if (!mcpMode) console.error(`Failed to parse ${entry.path}:`, err.message);
+      else process.stderr.write(`[CodeGraphX] Parse error ${entry.path}: ${err.message}\n`);
     }
   }
   
@@ -75,17 +83,29 @@ async function runScan(projectRoot, config, mcpMode = false) {
           d3Nodes.push({ id: f.file+"::"+s.name, type: s.type||"symbol", file: f.file });
         });
       });
+      // DEFINED_IN: every symbol connects back to its parent file
+      const definedInLinks = [];
+      results.forEach(f => {
+        (f.symbols||[]).forEach(s => {
+          definedInLinks.push({ source: f.file+"::"+s.name, target: f.file, type: "DEFINED_IN" });
+        });
+      });
+
       const callLinks = edges.map(edge => ({ source: edge.from, target: edge.to, type: edge.type }));
+
       const importLinks = [];
       results.forEach(f => {
         (f.imports||[]).forEach(im => {
-          const match = results.find(ff => path.basename(ff.file, path.extname(ff.file)) === im);
+          // Match by the last segment of a relative path or bare module name
+          const imBase = im.replace(/^.*[/\\]/, '').replace(/\.[^.]+$/, '');
+          const match = results.find(ff => path.basename(ff.file, path.extname(ff.file)) === imBase);
           if (match) {
             importLinks.push({ source: f.file, target: match.file, type: "IMPORTS" });
           }
         });
       });
-      const d3Graph = { nodes: d3Nodes, links: [...callLinks, ...importLinks] };
+
+      const d3Graph = { nodes: d3Nodes, links: [...definedInLinks, ...callLinks, ...importLinks] };
       fs.writeFileSync(path.join(outputDir, 'codegraph-graph.json'), JSON.stringify(d3Graph, null, 2), 'utf8');
     } catch (e) {
       console.warn('[GRAPH GEN] Could not write codegraph-graph.json:', e.message);
@@ -134,9 +154,9 @@ async function runScan(projectRoot, config, mcpMode = false) {
       console.warn('[TOON] Could not generate .toon output:', e.message);
     }
 
-    // === GEMINI.md AGENT INTEGRATION ===
+    // === GEMINI.md AGENT INTEGRATION (local-only) ===
     const geminiMdPath = path.join(projectRoot, 'GEMINI.md');
-    if (!fs.existsSync(geminiMdPath)) {
+    if (!vfs.isRemote && !fs.existsSync(geminiMdPath)) {
       const mdContent = `# Project Context (Auto-generated by CodeGraphX)
 Last updated: ${new Date().toISOString()}
 

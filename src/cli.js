@@ -233,16 +233,39 @@ program
 
 async function runScan() {
   const path = require('path');
+  const fs = require('fs');
   const { loadConfig } = require('./utils');
-  const { runScan: doScan } = require('./scanner'); // Import shared scanner
-  
+  const { runScan: doScan } = require('./scanner');
+
   const projectRoot = process.cwd();
+
+  // Auto-generate .codegraphxrc on first run so users can see and edit their config
+  const rcPath = path.join(projectRoot, '.codegraphxrc');
+  if (!fs.existsSync(rcPath)) {
+    const defaultConfig = {
+      ignore: [
+        ".git", "node_modules", "__pycache__", ".venv", "venv",
+        "dist", "build", ".next", "coverage", ".codegraphx",
+        "*.pyc", "*.egg-info"
+      ],
+      outputDir: ".codegraphx",
+      outputFile: "codebase.json",
+      extensions: [".py", ".js", ".ts", ".jsx", ".tsx"]
+    };
+    try {
+      fs.writeFileSync(rcPath, JSON.stringify(defaultConfig, null, 2), 'utf8');
+      console.log('⚙️  .codegraphxrc created with default settings.');
+    } catch (e) {
+      console.warn('Could not write .codegraphxrc:', e.message);
+    }
+  }
+
   const config = loadConfig(projectRoot);
-  
+
   console.log('🔍 Scanning codebase...');
-  const result = await doScan(projectRoot, config, false); // false = full mode with all outputs
-  
-  console.log(`✅ CodeGraph written to ${path.relative(projectRoot, path.join(config.outputDir, config.outputFile))}`);
+  await doScan(projectRoot, config, false);
+
+  console.log(`✅ CodeGraph written to ${path.relative(projectRoot, path.join(projectRoot, config.outputDir, config.outputFile))}`);
 }
 
 program
@@ -268,10 +291,15 @@ program
       console.error('No codegraph.html found, run `codegraphx scan` first.');
       process.exit(1);
     }
-    const openCmd =
-      process.platform === 'darwin' ? 'open' :
-      process.platform === 'win32' ? 'start' : 'xdg-open';
-    exec(`${openCmd} "${htmlFile}"`);
+    if (process.platform === 'darwin') {
+      exec(`open "${htmlFile}"`);
+    } else if (process.platform === 'win32') {
+      // On Windows CMD, `start "title" "file"` — empty title "" must come first
+      // otherwise the quoted path is interpreted as the window title
+      exec(`cmd /c start "" "${htmlFile}"`);
+    } else {
+      exec(`xdg-open "${htmlFile}"`);
+    }
     console.log('Opening codegraph.html dashboard...');
   });
 
@@ -517,6 +545,421 @@ program
       changed_nodes: impactedNodes,
       rule_summary: ruleSummary
     }, null, 2));
+  });
+
+// ─── GitHub Integration ──────────────────────────────────────────────────────
+
+const github = program.command('github').description('Analyse GitHub repositories without cloning');
+
+// Helper: parse "owner/repo" argument
+function parseRepo(arg) {
+  const parts = arg.split('/');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    console.error(`Invalid repository format "${arg}". Expected "owner/repo".`);
+    process.exit(1);
+  }
+  return { owner: parts[0], repo: parts[1] };
+}
+
+// Helper: resolve token (--token flag > stored token > prompt to auth)
+async function resolveToken(flagToken) {
+  if (flagToken) return flagToken;
+  const { getStoredToken, authenticate } = require('./github/auth');
+  let token = getStoredToken();
+  if (!token) {
+    console.log('No stored GitHub token found. Starting authentication...');
+    const result = await authenticate();
+    token = result.token;
+    console.log(`✅ Authenticated as @${result.username}`);
+  }
+  return token;
+}
+
+// Helper: build a GitHubVFS and run a full scan, returns { store, cgData }
+async function githubScan(owner, repo, branch, token, silent = false) {
+  const path = require('path');
+  const fs = require('fs');
+  const { GitHubVFS } = require('./vfs/github-vfs');
+  const { loadConfig } = require('./utils');
+  const { runScan } = require('./scanner');
+
+  const projectRoot = process.cwd();
+  const config = loadConfig(projectRoot);
+
+  const vfs = new GitHubVFS({
+    owner, repo, branch: branch || null, token,
+    cacheBaseDir: path.join(projectRoot, '.codegraphx', 'github-cache'),
+  });
+
+  await vfs.init(); // resolves default branch if not specified
+  const resolvedBranch = vfs.branch;
+
+  // Store output under .codegraphx/github/{owner}/{repo}/{branch}/
+  config.outputDir = path.join('.codegraphx', 'github', owner, repo, resolvedBranch);
+
+  if (!silent) console.log(`🔍 Scanning ${owner}/${repo}@${resolvedBranch}...`);
+
+  const result = await runScan(projectRoot, config, false, vfs);
+
+  if (!silent) {
+    const outDir = path.join(projectRoot, config.outputDir);
+    const outFile = path.join(outDir, config.outputFile);
+    console.log(`✅ Graph written to ${path.relative(projectRoot, outFile)}`);
+  }
+
+  // Load the stored graph for command use
+  const { GraphStore } = require('./store');
+  const store = new GraphStore(projectRoot, config);
+  const filesData = store.getFilesData();
+
+  return { filesData, owner, repo, branch: resolvedBranch, config, projectRoot };
+}
+
+// Helper: find which branch was actually stored for owner/repo
+// If preferredBranch is given and exists, use it; otherwise return the first stored branch dir.
+function resolveStoredBranch(owner, repo, projectRoot, preferredBranch) {
+  const path = require('path');
+  const fs = require('fs');
+  const { loadConfig } = require('./utils');
+  const baseDir = path.join(projectRoot, '.codegraphx', 'github', owner, repo);
+  if (!fs.existsSync(baseDir)) return preferredBranch || null;
+  if (preferredBranch) {
+    const config = loadConfig(projectRoot);
+    const candidate = path.join(baseDir, preferredBranch, config.outputFile || 'codebase.json');
+    if (fs.existsSync(candidate)) return preferredBranch;
+  }
+  // Auto-detect: pick the first directory that has a codebase.json
+  const { loadConfig: lc } = require('./utils');
+  const cfg = lc(projectRoot);
+  const entries = fs.readdirSync(baseDir, { withFileTypes: true });
+  for (const e of entries) {
+    if (e.isDirectory()) {
+      if (fs.existsSync(path.join(baseDir, e.name, cfg.outputFile || 'codebase.json'))) {
+        return e.name;
+      }
+    }
+  }
+  return preferredBranch || null;
+}
+
+// Helper: load existing graph (no re-scan)
+function loadGithubGraph(owner, repo, branch, projectRoot) {
+  const path = require('path');
+  const fs = require('fs');
+  const { loadConfig } = require('./utils');
+  const { GraphStore } = require('./store');
+
+  // Auto-detect branch if not specified or if the specified one isn't stored
+  const resolvedBranch = resolveStoredBranch(owner, repo, projectRoot, branch);
+  if (!resolvedBranch) return null;
+
+  const config = loadConfig(projectRoot);
+  config.outputDir = path.join('.codegraphx', 'github', owner, repo, resolvedBranch);
+
+  const jsonFile = path.join(projectRoot, config.outputDir, config.outputFile);
+  if (!fs.existsSync(jsonFile)) return null;
+
+  const cgData = JSON.parse(fs.readFileSync(jsonFile, 'utf8'));
+  cgData._branch = resolvedBranch;
+  return { cgData, config };
+}
+
+// ── cgx github auth ──────────────────────────────────────────────────────────
+github
+  .command('auth')
+  .description('Authenticate with GitHub via OAuth browser flow')
+  .action(async () => {
+    const { authenticate, getStoredAuth } = require('./github/auth');
+    const existing = getStoredAuth();
+    if (existing) {
+      console.log(`Already authenticated as @${existing.username} (since ${new Date(existing.createdAt).toLocaleDateString()}).`);
+      console.log('Run `cgx github logout` first to re-authenticate.');
+      return;
+    }
+    try {
+      const { username } = await authenticate();
+      console.log(`\n✅ Authenticated as @${username}`);
+    } catch (err) {
+      console.error('Authentication failed:', err.message);
+      process.exit(1);
+    }
+  });
+
+// ── cgx github logout ────────────────────────────────────────────────────────
+github
+  .command('logout')
+  .description('Remove stored GitHub token')
+  .action(() => {
+    const { deleteToken, getStoredAuth } = require('./github/auth');
+    const existing = getStoredAuth();
+    if (!existing) {
+      console.log('No stored token found.');
+      return;
+    }
+    deleteToken();
+    console.log(`✅ Logged out (was @${existing.username})`);
+  });
+
+// ── cgx github scan <owner/repo> ─────────────────────────────────────────────
+github
+  .command('scan <repo>')
+  .description('Scan a GitHub repository (e.g. vercel/next.js)')
+  .option('-b, --branch <branch>', 'Branch to scan (default: repo default branch)')
+  .option('-t, --token <token>', 'GitHub personal access token (overrides stored token)')
+  .action(async (repoArg, options) => {
+    const { owner, repo } = parseRepo(repoArg);
+    try {
+      const token = await resolveToken(options.token);
+      await githubScan(owner, repo, options.branch, token);
+    } catch (err) {
+      console.error('Scan failed:', err.message);
+      process.exit(1);
+    }
+  });
+
+// ── cgx github stats <owner/repo> ───────────────────────────────────────────
+github
+  .command('stats <repo>')
+  .description('Print file/symbol/edge stats for a GitHub repository')
+  .option('-b, --branch <branch>', 'Branch to use')
+  .option('-t, --token <token>', 'GitHub personal access token')
+  .option('--rescan', 'Force a fresh scan before showing stats')
+  .action(async (repoArg, options) => {
+    const path = require('path');
+    const { owner, repo } = parseRepo(repoArg);
+    const projectRoot = process.cwd();
+
+    try {
+      let filesData, branch, config;
+
+      if (options.rescan) {
+        const token = await resolveToken(options.token);
+        const result = await githubScan(owner, repo, options.branch, token, true);
+        filesData = result.filesData; branch = result.branch; config = result.config;
+      } else {
+        const loaded = loadGithubGraph(owner, repo, options.branch || null, projectRoot);
+        if (!loaded) {
+          console.error(`No scan data found. Run \`cgx github scan ${owner}/${repo}\` first, or use --rescan.`);
+          process.exit(1);
+        }
+        filesData = loaded.cgData.files; branch = loaded.cgData._branch;
+        // Re-build edges for counts
+        const { buildCallEdges } = require('./edgebuilder');
+        const edges = buildCallEdges(filesData);
+        const fileCount = filesData.length;
+        const symbolCount = filesData.reduce((n, f) => n + (f.symbols?.length || 0), 0);
+        const funcCount = filesData.reduce((n, f) => n + (f.symbols?.filter(s => s.type === 'function').length || 0), 0);
+        const classCount = filesData.reduce((n, f) => n + (f.symbols?.filter(s => s.type === 'class').length || 0), 0);
+        console.log(`GitHub Stats: ${owner}/${repo}@${branch}\n  Files: ${fileCount}\n  Symbols: ${symbolCount}\n    - Functions: ${funcCount}\n    - Classes: ${classCount}\n  Edges: ${edges.length}`);
+        return;
+      }
+
+      const { buildCallEdges } = require('./edgebuilder');
+      const edges = buildCallEdges(filesData);
+      const fileCount = filesData.length;
+      const symbolCount = filesData.reduce((n, f) => n + (f.symbols?.length || 0), 0);
+      const funcCount = filesData.reduce((n, f) => n + (f.symbols?.filter(s => s.type === 'function').length || 0), 0);
+      const classCount = filesData.reduce((n, f) => n + (f.symbols?.filter(s => s.type === 'class').length || 0), 0);
+      console.log(`GitHub Stats: ${owner}/${repo}@${branch}\n  Files: ${fileCount}\n  Symbols: ${symbolCount}\n    - Functions: ${funcCount}\n    - Classes: ${classCount}\n  Edges: ${edges.length}`);
+    } catch (err) {
+      console.error('Stats failed:', err.message);
+      process.exit(1);
+    }
+  });
+
+// ── cgx github query <owner/repo> <symbol> ──────────────────────────────────
+github
+  .command('query <repo> <symbol>')
+  .description('Look up a symbol in a GitHub repository')
+  .option('-b, --branch <branch>', 'Branch to use (auto-detected if omitted)')
+  .option('-t, --token <token>', 'GitHub personal access token')
+  .option('--rescan', 'Force a fresh scan before querying')
+  .action(async (repoArg, sym, options) => {
+    const { owner, repo } = parseRepo(repoArg);
+    const projectRoot = process.cwd();
+
+    try {
+      let filesData;
+
+      if (options.rescan) {
+        const token = await resolveToken(options.token);
+        const result = await githubScan(owner, repo, options.branch, token, true);
+        filesData = result.filesData;
+      } else {
+        const loaded = loadGithubGraph(owner, repo, options.branch, projectRoot);
+        if (!loaded) {
+          console.error(`No scan data found. Run \`cgx github scan ${owner}/${repo}\` first, or use --rescan.`);
+          process.exit(1);
+        }
+        filesData = loaded.cgData.files;
+      }
+
+      const matches = [];
+      filesData.forEach(f => {
+        (f.symbols || []).forEach(s => { if (s.name === sym) matches.push({ file: f.file, symbol: s }); });
+      });
+
+      if (!matches.length) {
+        console.error(`No symbol named "${sym}" found in ${owner}/${repo}.`);
+        process.exit(1);
+      }
+
+      matches.forEach(({ file, symbol }) => {
+        console.log(`\nFile: ${file}`);
+        console.log(`Type: ${symbol.type}`);
+        if (symbol.startPosition) console.log(`Location: line ${symbol.startPosition.row + 1}`);
+        if (symbol.calls?.length) console.log(`Calls: ${symbol.calls.join(', ')}`);
+        if (symbol.called_by?.length) console.log(`Called by: ${symbol.called_by.join(', ')}`);
+        if (symbol.imports?.length) console.log(`Imports: ${symbol.imports.join(', ')}`);
+      });
+    } catch (err) {
+      console.error('Query failed:', err.message);
+      process.exit(1);
+    }
+  });
+
+// ── cgx github doctor <owner/repo> ──────────────────────────────────────────
+github
+  .command('doctor <repo>')
+  .description('Analyse a GitHub repository graph for issues')
+  .option('-b, --branch <branch>', 'Branch to use (auto-detected if omitted)')
+  .option('-t, --token <token>', 'GitHub personal access token')
+  .option('--json', 'Output report as JSON')
+  .option('--no-calls', 'Skip unresolved call targets')
+  .option('--strict', 'Exit with code 1 if any issues found')
+  .option('--rescan', 'Force a fresh scan before running doctor')
+  .action(async (repoArg, options) => {
+    const { owner, repo } = parseRepo(repoArg);
+    const projectRoot = process.cwd();
+    const { runDoctor, printReport } = require('./doctor');
+
+    try {
+      let filesData;
+
+      if (options.rescan) {
+        const token = await resolveToken(options.token);
+        const result = await githubScan(owner, repo, options.branch, token, true);
+        filesData = result.filesData;
+      } else {
+        const loaded = loadGithubGraph(owner, repo, options.branch, projectRoot);
+        if (!loaded) {
+          console.error(`No scan data found. Run \`cgx github scan ${owner}/${repo}\` first, or use --rescan.`);
+          process.exit(1);
+        }
+        filesData = loaded.cgData.files;
+      }
+
+      const report = runDoctor(filesData, projectRoot);
+
+      if (options.calls === false) {
+        report.issues.unresolvedCalls = [];
+        report.summary.unresolvedCalls = 0;
+        report.summary.totalIssues = report.summary.parseErrors + report.summary.missingImports + report.summary.syntaxErrors;
+        report.summary.healthy = report.summary.totalIssues === 0;
+      }
+
+      if (options.json) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        printReport(report);
+      }
+
+      if (options.strict && !report.summary.healthy) process.exit(1);
+    } catch (err) {
+      console.error('Doctor failed:', err.message);
+      process.exit(1);
+    }
+  });
+
+// ── cgx github impact <owner/repo> <symbol> ─────────────────────────────────
+github
+  .command('impact <repo> <symbol>')
+  .description('Trace call impact of a symbol in a GitHub repository')
+  .option('-b, --branch <branch>', 'Branch to use (auto-detected if omitted)')
+  .option('-t, --token <token>', 'GitHub personal access token')
+  .option('--rescan', 'Force a fresh scan before tracing')
+  .action(async (repoArg, sym, options) => {
+    const { owner, repo } = parseRepo(repoArg);
+    const projectRoot = process.cwd();
+
+    try {
+      let filesData, edges;
+
+      if (options.rescan) {
+        const token = await resolveToken(options.token);
+        const result = await githubScan(owner, repo, options.branch, token, true);
+        filesData = result.filesData;
+        const { buildCallEdges } = require('./edgebuilder');
+        edges = buildCallEdges(filesData);
+      } else {
+        const loaded = loadGithubGraph(owner, repo, options.branch, projectRoot);
+        if (!loaded) {
+          console.error(`No scan data found. Run \`cgx github scan ${owner}/${repo}\` first, or use --rescan.`);
+          process.exit(1);
+        }
+        filesData = loaded.cgData.files;
+        edges = loaded.cgData.edges;
+      }
+
+      const roots = [];
+      filesData.forEach(f => {
+        (f.symbols || []).forEach(s => { if (s.name === sym) roots.push({ file: f.file, symbol: s }); });
+      });
+
+      if (!roots.length) {
+        console.error(`No symbol named "${sym}" found in ${owner}/${repo}.`);
+        process.exit(1);
+      }
+
+      const callEdges = edges.filter(e => e.type === 'CALLS');
+      const visited = new Set();
+
+      function printImpact(symFull, depth) {
+        if (visited.has(symFull)) return;
+        visited.add(symFull);
+        console.log(`${'  '.repeat(depth)}${symFull}`);
+        callEdges.forEach(e => { if (e.from === symFull) printImpact(e.to, depth + 1); });
+      }
+
+      roots.forEach(({ file, symbol }) => printImpact(`${file}::${symbol.name}`, 0));
+    } catch (err) {
+      console.error('Impact failed:', err.message);
+      process.exit(1);
+    }
+  });
+
+// ── cgx github dashboard <owner/repo> ────────────────────────────────────────
+github
+  .command('dashboard <repo>')
+  .description('Open the visual dashboard for a scanned GitHub repository')
+  .option('-b, --branch <branch>', 'Branch to use (auto-detected if omitted)')
+  .action((repoArg, options) => {
+    const path = require('path');
+    const fs = require('fs');
+    const { exec } = require('child_process');
+    const { owner, repo } = parseRepo(repoArg);
+    const projectRoot = process.cwd();
+
+    const branch = resolveStoredBranch(owner, repo, projectRoot, options.branch || null);
+    if (!branch) {
+      console.error(`No scan data found for ${owner}/${repo}. Run \`cgx github scan ${owner}/${repo}\` first.`);
+      process.exit(1);
+    }
+
+    const htmlFile = path.join(projectRoot, '.codegraphx', 'github', owner, repo, branch, 'codegraph.html');
+    if (!fs.existsSync(htmlFile)) {
+      console.error(`Dashboard not found at ${htmlFile}. Run \`cgx github scan ${owner}/${repo}\` first.`);
+      process.exit(1);
+    }
+
+    if (process.platform === 'darwin') {
+      exec(`open "${htmlFile}"`);
+    } else if (process.platform === 'win32') {
+      exec(`cmd /c start "" "${htmlFile}"`);
+    } else {
+      exec(`xdg-open "${htmlFile}"`);
+    }
+    console.log(`Opening dashboard for ${owner}/${repo}@${branch}...`);
   });
 
 program.parse(process.argv);

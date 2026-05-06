@@ -27,7 +27,8 @@ const NO_GRAPH_MSG =
   'root and then restart Gemini CLI.';
 
 class CodeGraphXServer {
-  constructor() {
+  // githubOpts: { owner, repo, branch, token } — if provided, uses GitHubVFS instead of local FS
+  constructor(githubOpts = null) {
     this.server = new Server(
       { name: "codegraphx", version: "1.0.0" },
       { capabilities: { tools: {}, resources: {} } }
@@ -35,6 +36,7 @@ class CodeGraphXServer {
 
     this.projectRoot = process.cwd();
     this.config = loadConfig(this.projectRoot);
+    this.githubOpts = githubOpts;
     this.store = new GraphStore(this.projectRoot, this.config);
     this.graph = { files: [], edges: [], generatedAt: null };
     this.bloom = null;
@@ -44,7 +46,6 @@ class CodeGraphXServer {
     this.setupResources();
 
     this.server.onerror = (error) => {
-      // Route MCP SDK errors to stderr, never stdout
       process.stderr.write('[CodeGraphX] MCP Error: ' + error + '\n');
     };
 
@@ -103,37 +104,65 @@ class CodeGraphXServer {
   async initialize() {
     log("Initializing MCP Server...");
 
-    // Try to load existing graph data first
-    this.graph.files = this.store.getFilesData();
-    
-    const outputDir = path.join(this.projectRoot, this.config.outputDir);
-    const codebasePath = path.join(outputDir, this.config.outputFile);
+    if (this.githubOpts) {
+      // ── GitHub mode: build graph from remote repo via GitHubVFS ──
+      const { owner, repo, branch, token } = this.githubOpts;
+      log(`GitHub mode: ${owner}/${repo}${branch ? '@' + branch : ''}`);
 
-    // Check if we have valid cached data
-    const hasCache = this.graph.files.length > 0 && fs.existsSync(codebasePath);
-    
-    if (hasCache) {
-      // Load edges and metadata from cache
-      this.graph.edges = buildCallEdges(this.graph.files);
+      const { GitHubVFS } = require("../vfs/github-vfs");
+      const vfs = new GitHubVFS({
+        owner, repo, branch: branch || null, token,
+        cacheBaseDir: path.join(this.projectRoot, ".codegraphx", "github-cache"),
+      });
+
       try {
-        const data = JSON.parse(fs.readFileSync(codebasePath, "utf8"));
-        this.graph.generatedAt = data.generatedAt;
-      } catch (e) {
-        warn("Could not read generatedAt from codebase.json:", e.message);
-      }
-    } else {
-      // === AUTO-HEAL: Graph empty or missing, trigger scan ===
-      warn("Graph not initialized or empty. Running auto-scan...");
-      try {
+        await vfs.init();
+        const resolvedBranch = vfs.branch;
+
+        // Override outputDir so GitHub scan artifacts land in their own subdirectory
+        this.config.outputDir = path.join(".codegraphx", "github", owner, repo, resolvedBranch);
+        // Recreate store with updated config
+        this.store = new GraphStore(this.projectRoot, this.config);
+
         const { runScan } = require("../scanner");
-        const scanned = await runScan(this.projectRoot, this.config, true); // mcpMode=true for fast startup
+        const scanned = await runScan(this.projectRoot, this.config, true, vfs);
         this.graph.files = scanned.files;
         this.graph.edges = scanned.edges;
         this.graph.generatedAt = scanned.generatedAt;
-        log(`Auto-scan complete: ${this.graph.files.length} files, ${this.graph.edges.length} edges.`);
-      } catch (scanError) {
-        warn("Auto-scan failed:", scanError.message);
-        warn("Graph will remain empty. Run 'codegraphx scan' manually for full features.");
+        log(`GitHub scan complete: ${this.graph.files.length} files, ${this.graph.edges.length} edges.`);
+      } catch (err) {
+        warn("GitHub scan failed:", err.message);
+        warn("Graph will be empty. Check your token and repository name.");
+      }
+    } else {
+      // ── Local mode: existing auto-heal logic ──
+      this.graph.files = this.store.getFilesData();
+
+      const outputDir = path.join(this.projectRoot, this.config.outputDir);
+      const codebasePath = path.join(outputDir, this.config.outputFile);
+      const hasCache = this.graph.files.length > 0 && fs.existsSync(codebasePath);
+
+      if (hasCache) {
+        this.graph.edges = buildCallEdges(this.graph.files);
+        try {
+          const data = JSON.parse(fs.readFileSync(codebasePath, "utf8"));
+          this.graph.generatedAt = data.generatedAt;
+        } catch (e) {
+          warn("Could not read generatedAt from codebase.json:", e.message);
+        }
+      } else {
+        warn("Graph not initialized or empty. Running auto-scan...");
+        try {
+          const { runScan } = require("../scanner");
+          const scanned = await runScan(this.projectRoot, this.config, true);
+          this.graph.files = scanned.files;
+          this.graph.edges = scanned.edges;
+          this.graph.generatedAt = scanned.generatedAt;
+          log(`Auto-scan complete: ${this.graph.files.length} files, ${this.graph.edges.length} edges.`);
+        } catch (scanError) {
+          warn("Auto-scan failed:", scanError.message);
+          warn("Graph will remain empty. Run 'codegraphx scan' manually for full features.");
+        }
       }
     }
     
@@ -146,10 +175,11 @@ class CodeGraphXServer {
 
     if (!this.graphReady) {
       warn("No files loaded — graph is empty.");
-      warn("Run `codegraphx scan` in the project root, then restart Gemini CLI.");
+      if (!this.githubOpts) warn("Run `codegraphx scan` in the project root, then restart your AI agent.");
     }
 
-    // Load Bloom Filter (or create if missing after auto-scan)
+    // Load Bloom Filter (or create if missing after scan)
+    const outputDir = path.join(this.projectRoot, this.config.outputDir);
     const bloomPath = path.join(outputDir, "symbols.bloom");
     if (fs.existsSync(bloomPath)) {
       try {
@@ -607,7 +637,30 @@ class CodeGraphXServer {
 }
 
 if (require.main === module) {
-  const server = new CodeGraphXServer();
+  // Parse --github owner/repo and --branch flags from argv
+  // (These are set by bin/cgx-mcp when launching in GitHub mode)
+  const args = process.argv.slice(2);
+  let githubOpts = null;
+
+  const githubIdx = args.indexOf('--github');
+  if (githubIdx !== -1 && args[githubIdx + 1]) {
+    const repoParts = args[githubIdx + 1].split('/');
+    if (repoParts.length === 2) {
+      const branchIdx = args.indexOf('--branch');
+      const branch = branchIdx !== -1 ? args[branchIdx + 1] : null;
+
+      const { getStoredToken } = require('../github/auth');
+      const token = getStoredToken();
+      if (!token) {
+        process.stderr.write('[CodeGraphX] No stored GitHub token. Run `cgx github auth` first.\n');
+        process.exit(1);
+      }
+
+      githubOpts = { owner: repoParts[0], repo: repoParts[1], branch, token };
+    }
+  }
+
+  const server = new CodeGraphXServer(githubOpts);
   server.initialize()
     .then(() => server.run())
     .catch((error) => {

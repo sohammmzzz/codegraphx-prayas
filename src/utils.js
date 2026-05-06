@@ -158,7 +158,7 @@ function loadConfig(projectRoot = process.cwd()) {
 ];
   config.outputDir = config.outputDir || ".codegraphx";
   config.outputFile = config.outputFile || "codebase.json";
-  config.extensions = config.extensions || [".py"];
+  config.extensions = config.extensions || [".py", ".js", ".ts", ".jsx", ".tsx"];
   return config;
 }
 

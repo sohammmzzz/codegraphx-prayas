@@ -1,16 +1,43 @@
 #!/usr/bin/env node
 /**
  * CodeGraphX MCP Server Entry Point
+ *
+ * Flags (passed through to mcp-server.js):
+ *   --github owner/repo   Serve a remote GitHub repository instead of local FS
+ *   --branch <branch>     Branch to scan (default: repo default branch)
  */
 const { CodeGraphXServer } = require('../src/server/mcp-server.js');
 
-const server = new CodeGraphXServer();
+// Argument parsing is handled inside mcp-server.js when require.main === module,
+// but since we require it here, we re-parse args and pass githubOpts explicitly.
+const args = process.argv.slice(2);
+let githubOpts = null;
+
+const githubIdx = args.indexOf('--github');
+if (githubIdx !== -1 && args[githubIdx + 1]) {
+  const repoParts = args[githubIdx + 1].split('/');
+  if (repoParts.length === 2) {
+    const branchIdx = args.indexOf('--branch');
+    const branch = branchIdx !== -1 ? args[branchIdx + 1] : null;
+
+    const { getStoredToken } = require('../src/github/auth');
+    const token = getStoredToken();
+    if (!token) {
+      process.stderr.write('[CodeGraphX] No stored GitHub token. Run `cgx github auth` first.\n');
+      process.exit(1);
+    }
+
+    githubOpts = { owner: repoParts[0], repo: repoParts[1], branch, token };
+  }
+}
+
+const server = new CodeGraphXServer(githubOpts);
 server.initialize().then(() => {
   server.run().catch((error) => {
-    console.error("Server error:", error);
+    process.stderr.write('[CodeGraphX] Server error: ' + error.stack + '\n');
     process.exit(1);
   });
 }).catch((error) => {
-  console.error("Initialization error:", error);
+  process.stderr.write('[CodeGraphX] Initialization error: ' + error.stack + '\n');
   process.exit(1);
 });
