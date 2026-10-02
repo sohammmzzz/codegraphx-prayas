@@ -12,3 +12,5 @@ tests/
 demo.py
 live_test.py
 GEMINI.md
+# Golden batch demo app (not part of the npm package)
+golden-batch/
